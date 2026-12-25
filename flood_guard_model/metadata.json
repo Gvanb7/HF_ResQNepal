@@ -1,0 +1,17 @@
+{
+    "project": "FloodGuard AI",
+    "model": "Random Forest Regressor",
+    "location": "Khokana",
+    "target": "river_discharge_next_day",
+    "forecast_horizon": "1 day",
+    "number_of_features": 13,
+    "training_observations": 1065,
+    "hyperparameters": {
+        "n_estimators": 500,
+        "max_depth": 10,
+        "min_samples_split": 2,
+        "min_samples_leaf": 2,
+        "max_features": 1.0,
+        "random_state": 42
+    }
+}

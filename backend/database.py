@@ -38,6 +38,18 @@ def initialize_database():
         )
     """)
 
+
+    # Store daily weather values for ML feature generation
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS daily_weather (
+            observation_date TEXT PRIMARY KEY,
+            temperature_mean_c REAL,
+            relative_humidity_mean_pct REAL,
+            soil_moisture_0_100cm_m3m3 REAL,
+            wind_speed_max_kmh REAL
+        )
+    """)
+
     connection.commit()
     connection.close()
 

@@ -3,10 +3,10 @@ from flask import Flask, request, jsonify
 import joblib
 import pandas as pd
 from pathlib import Path
-from datetime import date
+from datetime import date, timedelta
 
 from database import initialize_database, get_connection
-
+from feature_engineering import generate_features
 
 # --------------------------------------------------
 # 1. APPLICATION CONFIGURATION
@@ -186,6 +186,161 @@ def get_observations():
         }), 500
 
 
+
+# --------------------------------------------------
+# 7. ESP32 SENSOR DATA API
+# --------------------------------------------------
+
+@app.route("/sensor-data", methods=["POST"])
+def add_sensor_data():
+
+    try:
+        data = request.get_json()
+
+        if not isinstance(data, dict):
+            return jsonify({
+                "error": "Send a valid JSON object"
+            }), 400
+
+        required_fields = [
+            "temperature_c",
+            "humidity_pct",
+            "soil_moisture",
+            "water_level_cm"
+        ]
+
+        missing_fields = [
+            field for field in required_fields
+            if field not in data
+        ]
+
+        if missing_fields:
+            return jsonify({
+                "error": "Missing required fields",
+                "missing_fields": missing_fields
+            }), 400
+
+        # Convert values to numbers
+        temperature = float(data["temperature_c"])
+        humidity = float(data["humidity_pct"])
+        soil_moisture = float(data["soil_moisture"])
+        water_level = float(data["water_level_cm"])
+
+        values = [
+            temperature,
+            humidity,
+            soil_moisture,
+            water_level
+        ]
+
+        if not all(pd.notna(value) for value in values):
+            return jsonify({
+                "error": "Sensor values cannot be null or invalid"
+            }), 400
+
+        # Basic validation
+        if not 0 <= humidity <= 100:
+            return jsonify({
+                "error": "Humidity must be between 0 and 100"
+            }), 400
+
+        if not 0 <= soil_moisture <= 100:
+            return jsonify({
+                "error": "Soil moisture must be between 0 and 100"
+            }), 400
+
+        if water_level < 0:
+            return jsonify({
+                "error": "Water level cannot be negative"
+            }), 400
+
+        # Store readings in SQLite
+        connection = get_connection()
+
+        connection.execute("""
+            INSERT INTO sensor_readings (
+                temperature_c,
+                humidity_pct,
+                soil_moisture,
+                water_level_cm
+            )
+            VALUES (?, ?, ?, ?)
+        """, (
+            temperature,
+            humidity,
+            soil_moisture,
+            water_level
+        ))
+
+        connection.commit()
+        connection.close()
+
+        return jsonify({
+            "message": "Sensor readings saved successfully",
+            "temperature_c": temperature,
+            "humidity_pct": humidity,
+            "soil_moisture": soil_moisture,
+            "water_level_cm": water_level
+        }), 201
+
+    except (ValueError, TypeError) as error:
+
+        return jsonify({
+            "error": str(error)
+        }), 400
+
+    except Exception:
+
+        app.logger.exception("Sensor data storage failed")
+
+        return jsonify({
+            "error": "Failed to save sensor readings"
+        }), 500
+
+# --------------------------------------------------
+# GET STORED SENSOR READINGS API
+# --------------------------------------------------
+
+@app.route("/sensor-data", methods=["GET"])
+def get_sensor_data():
+
+    try:
+        connection = get_connection()
+
+        rows = connection.execute("""
+            SELECT
+                id,
+                recorded_at,
+                temperature_c,
+                humidity_pct,
+                soil_moisture,
+                water_level_cm
+            FROM sensor_readings
+            ORDER BY id DESC
+            LIMIT 50
+        """).fetchall()
+
+        connection.close()
+
+        readings = [
+            dict(row) for row in rows
+        ]
+
+        return jsonify({
+            "count": len(readings),
+            "sensor_readings": readings
+        })
+
+    except Exception:
+
+        app.logger.exception("Failed to retrieve sensor readings")
+
+        return jsonify({
+            "error": "Could not retrieve sensor readings"
+        }), 500
+
+
+
 # --------------------------------------------------
 # 7. ML PREDICTION API
 # --------------------------------------------------
@@ -256,6 +411,104 @@ def predict():
             "error": "Internal prediction error"
         }), 500
 
+# --------------------------------------------------
+# AUTOMATIC ML PREDICTION API
+# --------------------------------------------------
+
+@app.route("/predict/latest", methods=["POST"])
+def predict_latest():
+
+    try:
+        data = request.get_json(silent=True) or {}
+
+        if not isinstance(data, dict):
+            return jsonify({
+                "error": "Send a valid JSON object"
+            }), 400
+
+        # Use the requested date, or find the latest stored date
+        observation_date = data.get("observation_date")
+
+        if observation_date:
+            observation_date = date.fromisoformat(
+                observation_date
+            ).isoformat()
+
+        else:
+            connection = get_connection()
+
+            try:
+                row = connection.execute("""
+                    SELECT MAX(observation_date) AS latest_date
+                    FROM daily_observations
+                """).fetchone()
+
+            finally:
+                connection.close()
+
+            observation_date = row["latest_date"]
+
+            if observation_date is None:
+                return jsonify({
+                    "error": "No daily observations found."
+                }), 400
+
+        # Automatically generate the 13 model features
+        features = generate_features(observation_date)
+
+        # Maintain the exact training feature order
+        input_data = pd.DataFrame(
+            [[features[feature] for feature in feature_list]],
+            columns=feature_list
+        )
+
+        input_data = input_data.apply(
+            pd.to_numeric,
+            errors="raise"
+        )
+
+        if input_data.isna().any().any():
+            return jsonify({
+                "error": "Generated features contain missing values"
+            }), 400
+
+        # Generate next-day discharge prediction
+        prediction = float(
+            model.predict(input_data)[0]
+        )
+
+        target_date = (
+            date.fromisoformat(observation_date)
+            + timedelta(days=1)
+        ).isoformat()
+
+        return jsonify({
+            "message": "Automatic prediction generated successfully",
+            "location": "Khokana",
+            "input_observation_date": observation_date,
+            "forecast_date": target_date,
+            "predicted_next_day_discharge_m3s": round(
+                prediction, 4
+            ),
+            "unit": "m3/s",
+            "forecast_horizon": "1 day",
+            "model": "Random Forest Regressor",
+            "features_used": features
+        }), 200
+
+    except (TypeError, ValueError) as error:
+
+        return jsonify({
+            "error": str(error)
+        }), 400
+
+    except Exception:
+
+        app.logger.exception("Automatic prediction failed")
+
+        return jsonify({
+            "error": "Internal automatic prediction error"
+        }), 500
 
 # --------------------------------------------------
 # 8. RUN APPLICATION
