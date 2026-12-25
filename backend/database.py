@@ -1,4 +1,3 @@
-
 import sqlite3
 from pathlib import Path
 
@@ -72,17 +71,66 @@ def initialize_database():
             )
         """)
 
+        # Store daily sensor summaries
         cursor.execute("""
-        CREATE TABLE IF NOT EXISTS sensor_daily_summaries (
-            observation_date TEXT PRIMARY KEY,
-            temperature_mean_c REAL,
-            relative_humidity_mean_pct REAL,
-            reading_count INTEGER NOT NULL DEFAULT 0,
-            water_level_min_cm REAL,
-            water_level_max_cm REAL,
-            updated_at TEXT DEFAULT CURRENT_TIMESTAMP
-        )
-    """)
+            CREATE TABLE IF NOT EXISTS sensor_daily_summaries (
+                observation_date TEXT PRIMARY KEY,
+                temperature_mean_c REAL,
+                relative_humidity_mean_pct REAL,
+                reading_count INTEGER NOT NULL DEFAULT 0,
+                water_level_min_cm REAL,
+                water_level_max_cm REAL,
+                updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+
+        # Store simulated rainfall separately from historical observations
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS simulated_rainfall (
+                observation_date TEXT PRIMARY KEY,
+                rainfall_mm REAL NOT NULL,
+                data_source TEXT NOT NULL DEFAULT 'SIMULATED',
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS simulated_weather (
+                observation_date TEXT PRIMARY KEY,
+                temperature_mean_c REAL NOT NULL,
+                relative_humidity_mean_pct REAL NOT NULL,
+                soil_moisture_0_100cm_m3m3 REAL NOT NULL,
+                wind_speed_max_kmh REAL NOT NULL,
+                data_source TEXT NOT NULL DEFAULT 'SIMULATED',
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+
+        # Store simulated weather separately from historical weather
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS simulated_weather (
+                observation_date TEXT PRIMARY KEY,
+                temperature_mean_c REAL NOT NULL,
+                relative_humidity_mean_pct REAL NOT NULL,
+                soil_moisture_0_100cm_m3m3 REAL NOT NULL,
+                wind_speed_max_kmh REAL NOT NULL,
+                data_source TEXT NOT NULL DEFAULT 'SIMULATED',
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+
+                # Store historical and simulated ML predictions
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS prediction_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                input_observation_date TEXT NOT NULL,
+                forecast_date TEXT NOT NULL,
+                predicted_discharge_m3s REAL NOT NULL,
+                data_source TEXT NOT NULL,
+                model_name TEXT NOT NULL,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
 
         connection.commit()
 
@@ -91,9 +139,6 @@ def initialize_database():
 
     print("FloodGuard AI database initialized successfully.")
 
-
-if __name__ == "__main__":
-    initialize_database()
 
 def update_board1_daily_summary(connection, observation_date):
     connection.execute("""
@@ -128,4 +173,6 @@ def update_board1_daily_summary(connection, observation_date):
             updated_at = CURRENT_TIMESTAMP
     """, (observation_date, observation_date))
 
-    connection.commit()
+
+if __name__ == "__main__":
+    initialize_database()
