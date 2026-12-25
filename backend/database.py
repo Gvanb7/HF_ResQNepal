@@ -13,48 +13,119 @@ def get_connection():
 
 
 def initialize_database():
-
     connection = get_connection()
-    cursor = connection.cursor()
 
-    # Store readings received from ESP32
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS sensor_readings (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            recorded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            temperature_c REAL,
-            humidity_pct REAL,
-            soil_moisture REAL,
-            water_level_cm REAL
-        )
-    """)
+    try:
+        cursor = connection.cursor()
 
-    # Store daily manually entered observations
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS daily_observations (
-            observation_date TEXT PRIMARY KEY,
-            rainfall_mm REAL NOT NULL,
-            river_discharge_m3s REAL NOT NULL
-        )
-    """)
+        # Store readings received from both ESP32 boards
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS sensor_readings (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                recorded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                device_id TEXT,
+                temperature_c REAL,
+                humidity_pct REAL,
+                soil_moisture REAL,
+                water_level_cm REAL,
+                rain_detected INTEGER
+            )
+        """)
 
+        # Migrate existing databases safely
+        existing_columns = {
+            row["name"]
+            for row in cursor.execute(
+                "PRAGMA table_info(sensor_readings)"
+            ).fetchall()
+        }
 
-    # Store daily weather values for ML feature generation
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS daily_weather (
+        if "device_id" not in existing_columns:
+            cursor.execute("""
+                ALTER TABLE sensor_readings
+                ADD COLUMN device_id TEXT
+            """)
+
+        if "rain_detected" not in existing_columns:
+            cursor.execute("""
+                ALTER TABLE sensor_readings
+                ADD COLUMN rain_detected INTEGER
+            """)
+
+        # Store daily manually entered observations
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS daily_observations (
+                observation_date TEXT PRIMARY KEY,
+                rainfall_mm REAL NOT NULL,
+                river_discharge_m3s REAL NOT NULL
+            )
+        """)
+
+        # Store daily weather values for ML feature generation
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS daily_weather (
+                observation_date TEXT PRIMARY KEY,
+                temperature_mean_c REAL,
+                relative_humidity_mean_pct REAL,
+                soil_moisture_0_100cm_m3m3 REAL,
+                wind_speed_max_kmh REAL
+            )
+        """)
+
+        cursor.execute("""
+        CREATE TABLE IF NOT EXISTS sensor_daily_summaries (
             observation_date TEXT PRIMARY KEY,
             temperature_mean_c REAL,
             relative_humidity_mean_pct REAL,
-            soil_moisture_0_100cm_m3m3 REAL,
-            wind_speed_max_kmh REAL
+            reading_count INTEGER NOT NULL DEFAULT 0,
+            water_level_min_cm REAL,
+            water_level_max_cm REAL,
+            updated_at TEXT DEFAULT CURRENT_TIMESTAMP
         )
     """)
 
-    connection.commit()
-    connection.close()
+        connection.commit()
+
+    finally:
+        connection.close()
 
     print("FloodGuard AI database initialized successfully.")
 
 
 if __name__ == "__main__":
     initialize_database()
+
+def update_board1_daily_summary(connection, observation_date):
+    connection.execute("""
+        INSERT INTO sensor_daily_summaries (
+            observation_date,
+            temperature_mean_c,
+            relative_humidity_mean_pct,
+            reading_count,
+            water_level_min_cm,
+            water_level_max_cm,
+            updated_at
+        )
+        SELECT
+            ?,
+            AVG(temperature_c),
+            AVG(humidity_pct),
+            COUNT(*),
+            MIN(water_level_cm),
+            MAX(water_level_cm),
+            CURRENT_TIMESTAMP
+        FROM sensor_readings
+        WHERE device_id = 'ESP32_BOARD_1'
+          AND DATE(
+              DATETIME(recorded_at, '+5 hours', '+45 minutes')
+          ) = ?
+        ON CONFLICT(observation_date) DO UPDATE SET
+            temperature_mean_c = excluded.temperature_mean_c,
+            relative_humidity_mean_pct = excluded.relative_humidity_mean_pct,
+            reading_count = excluded.reading_count,
+            water_level_min_cm = excluded.water_level_min_cm,
+            water_level_max_cm = excluded.water_level_max_cm,
+            updated_at = CURRENT_TIMESTAMP
+    """, (observation_date, observation_date))
+
+    connection.commit()

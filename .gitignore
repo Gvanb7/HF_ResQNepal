@@ -31,3 +31,6 @@ Thumbs.db
 # OS files
 .DS_Store
 Thumbs.db
+
+# Historical ML datasets (keep locally, do not upload)
+backend/CORRECTED_2023_2026_NEPAL_FLOOD_WEATHER_KAGGLE*.csv

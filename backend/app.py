@@ -1,12 +1,20 @@
 
+from database import (
+    initialize_database,
+    get_connection,
+    update_board1_daily_summary
+)
+
 from flask import Flask, request, jsonify
 import joblib
 import pandas as pd
+import math
+
 from pathlib import Path
 from datetime import date, timedelta
 
-from database import initialize_database, get_connection
 from feature_engineering import generate_features
+
 
 # --------------------------------------------------
 # 1. APPLICATION CONFIGURATION
@@ -60,7 +68,7 @@ def home():
 def add_observation():
 
     try:
-        data = request.get_json()
+        data = request.get_json(silent=True)
 
         if not isinstance(data, dict):
             return jsonify({
@@ -84,18 +92,16 @@ def add_observation():
                 "missing_fields": missing_fields
             }), 400
 
-        # Validate date
         observation_date = date.fromisoformat(
             data["observation_date"]
         ).isoformat()
 
-        # Validate numerical values
         rainfall = float(data["rainfall_mm"])
         discharge = float(data["river_discharge_m3s"])
 
-        if not pd.notna(rainfall) or not pd.notna(discharge):
+        if not math.isfinite(rainfall) or not math.isfinite(discharge):
             return jsonify({
-                "error": "Values must be valid numbers"
+                "error": "Values must be valid finite numbers"
             }), 400
 
         if rainfall < 0 or discharge < 0:
@@ -105,25 +111,28 @@ def add_observation():
 
         connection = get_connection()
 
-        connection.execute("""
-            INSERT INTO daily_observations (
+        try:
+            connection.execute("""
+                INSERT INTO daily_observations (
+                    observation_date,
+                    rainfall_mm,
+                    river_discharge_m3s
+                )
+                VALUES (?, ?, ?)
+                ON CONFLICT(observation_date)
+                DO UPDATE SET
+                    rainfall_mm = excluded.rainfall_mm,
+                    river_discharge_m3s = excluded.river_discharge_m3s
+            """, (
                 observation_date,
-                rainfall_mm,
-                river_discharge_m3s
-            )
-            VALUES (?, ?, ?)
-            ON CONFLICT(observation_date)
-            DO UPDATE SET
-                rainfall_mm = excluded.rainfall_mm,
-                river_discharge_m3s = excluded.river_discharge_m3s
-        """, (
-            observation_date,
-            rainfall,
-            discharge
-        ))
+                rainfall,
+                discharge
+            ))
 
-        connection.commit()
-        connection.close()
+            connection.commit()
+
+        finally:
+            connection.close()
 
         return jsonify({
             "message": "Daily observation saved successfully",
@@ -157,16 +166,18 @@ def get_observations():
     try:
         connection = get_connection()
 
-        rows = connection.execute("""
-            SELECT
-                observation_date,
-                rainfall_mm,
-                river_discharge_m3s
-            FROM daily_observations
-            ORDER BY observation_date DESC
-        """).fetchall()
+        try:
+            rows = connection.execute("""
+                SELECT
+                    observation_date,
+                    rainfall_mm,
+                    river_discharge_m3s
+                FROM daily_observations
+                ORDER BY observation_date DESC
+            """).fetchall()
 
-        connection.close()
+        finally:
+            connection.close()
 
         observations = [
             dict(row) for row in rows
@@ -186,119 +197,178 @@ def get_observations():
         }), 500
 
 
-
 # --------------------------------------------------
 # 7. ESP32 SENSOR DATA API
 # --------------------------------------------------
 
 @app.route("/sensor-data", methods=["POST"])
-def add_sensor_data():
+def receive_sensor_data():
 
-    try:
-        data = request.get_json()
+    data = request.get_json(silent=True)
 
-        if not isinstance(data, dict):
-            return jsonify({
-                "error": "Send a valid JSON object"
-            }), 400
+    if not data:
+        return jsonify({
+            "error": "Invalid or missing JSON data"
+        }), 400
+
+    device_id = data.get("device_id")
+
+    if device_id not in ["ESP32_BOARD_1", "ESP32_BOARD_2"]:
+        return jsonify({
+            "error": "Invalid or missing device_id"
+        }), 400
+
+    # Board 1: DHT22 + Ultrasonic sensor
+    if device_id == "ESP32_BOARD_1":
 
         required_fields = [
             "temperature_c",
             "humidity_pct",
-            "soil_moisture",
             "water_level_cm"
         ]
 
-        missing_fields = [
-            field for field in required_fields
-            if field not in data
+    # Board 2: Soil moisture + Rain sensor
+    else:
+
+        required_fields = [
+            "soil_moisture",
+            "rain_detected"
         ]
 
-        if missing_fields:
-            return jsonify({
-                "error": "Missing required fields",
-                "missing_fields": missing_fields
-            }), 400
+    missing_fields = [
+        field for field in required_fields
+        if field not in data or data[field] is None
+    ]
 
-        # Convert values to numbers
-        temperature = float(data["temperature_c"])
-        humidity = float(data["humidity_pct"])
-        soil_moisture = float(data["soil_moisture"])
-        water_level = float(data["water_level_cm"])
-
-        values = [
-            temperature,
-            humidity,
-            soil_moisture,
-            water_level
-        ]
-
-        if not all(pd.notna(value) for value in values):
-            return jsonify({
-                "error": "Sensor values cannot be null or invalid"
-            }), 400
-
-        # Basic validation
-        if not 0 <= humidity <= 100:
-            return jsonify({
-                "error": "Humidity must be between 0 and 100"
-            }), 400
-
-        if not 0 <= soil_moisture <= 100:
-            return jsonify({
-                "error": "Soil moisture must be between 0 and 100"
-            }), 400
-
-        if water_level < 0:
-            return jsonify({
-                "error": "Water level cannot be negative"
-            }), 400
-
-        # Store readings in SQLite
-        connection = get_connection()
-
-        connection.execute("""
-            INSERT INTO sensor_readings (
-                temperature_c,
-                humidity_pct,
-                soil_moisture,
-                water_level_cm
-            )
-            VALUES (?, ?, ?, ?)
-        """, (
-            temperature,
-            humidity,
-            soil_moisture,
-            water_level
-        ))
-
-        connection.commit()
-        connection.close()
-
+    if missing_fields:
         return jsonify({
-            "message": "Sensor readings saved successfully",
-            "temperature_c": temperature,
-            "humidity_pct": humidity,
-            "soil_moisture": soil_moisture,
-            "water_level_cm": water_level
-        }), 201
+            "error": "Missing required fields",
+            "missing_fields": missing_fields
+        }), 400
 
-    except (ValueError, TypeError) as error:
+    try:
+        temperature = (
+            float(data["temperature_c"])
+            if "temperature_c" in data else None
+        )
+
+        humidity = (
+            float(data["humidity_pct"])
+            if "humidity_pct" in data else None
+        )
+
+        soil_moisture = (
+            float(data["soil_moisture"])
+            if "soil_moisture" in data else None
+        )
+
+        water_level = (
+            float(data["water_level_cm"])
+            if "water_level_cm" in data else None
+        )
+
+        rain_detected = (
+            int(bool(data["rain_detected"]))
+            if "rain_detected" in data else None
+        )
+
+        if temperature is not None and not -50 <= temperature <= 80:
+            raise ValueError(
+                "Temperature is outside the valid range."
+            )
+
+        if humidity is not None and not 0 <= humidity <= 100:
+            raise ValueError(
+                "Humidity must be between 0 and 100."
+            )
+
+        if soil_moisture is not None and not 0 <= soil_moisture <= 100:
+            raise ValueError(
+                "Soil moisture must be between 0 and 100."
+            )
+
+        if water_level is not None and water_level < 0:
+            raise ValueError(
+                "Water level cannot be negative."
+            )
+
+    except (TypeError, ValueError) as error:
 
         return jsonify({
             "error": str(error)
         }), 400
 
-    except Exception:
+    connection = get_connection()
 
-        app.logger.exception("Sensor data storage failed")
+    try:
+
+        # Insert sensor reading
+        connection.execute("""
+            INSERT INTO sensor_readings (
+                device_id,
+                temperature_c,
+                humidity_pct,
+                soil_moisture,
+                water_level_cm,
+                rain_detected
+            )
+            VALUES (?, ?, ?, ?, ?, ?)
+        """, (
+            device_id,
+            temperature,
+            humidity,
+            soil_moisture,
+            water_level,
+            rain_detected
+        ))
+
+        # Update Board 1 daily summary automatically
+        if device_id == "ESP32_BOARD_1":
+
+            recorded_at = connection.execute("""
+                SELECT recorded_at
+                FROM sensor_readings
+                ORDER BY id DESC
+                LIMIT 1
+            """).fetchone()[0]
+
+            observation_date = connection.execute("""
+                SELECT DATE(
+                    DATETIME(?, '+5 hours', '+45 minutes')
+                )
+            """, (recorded_at,)).fetchone()[0]
+
+            update_board1_daily_summary(
+                connection,
+                observation_date
+            )
+
+        # Commit sensor reading and daily summary together
+        connection.commit()
+
+    except Exception as error:
+
+        connection.rollback()
+
+        app.logger.exception(
+            "Sensor data storage or daily summary update failed"
+        )
 
         return jsonify({
-            "error": "Failed to save sensor readings"
+            "error": str(error)
         }), 500
 
+    finally:
+        connection.close()
+
+    return jsonify({
+        "message": "Sensor readings saved successfully",
+        "device_id": device_id
+    }), 201
+
+
 # --------------------------------------------------
-# GET STORED SENSOR READINGS API
+# 8. GET STORED SENSOR READINGS API
 # --------------------------------------------------
 
 @app.route("/sensor-data", methods=["GET"])
@@ -307,20 +377,24 @@ def get_sensor_data():
     try:
         connection = get_connection()
 
-        rows = connection.execute("""
-            SELECT
-                id,
-                recorded_at,
-                temperature_c,
-                humidity_pct,
-                soil_moisture,
-                water_level_cm
-            FROM sensor_readings
-            ORDER BY id DESC
-            LIMIT 50
-        """).fetchall()
+        try:
+            rows = connection.execute("""
+                SELECT
+                    id,
+                    recorded_at,
+                    device_id,
+                    temperature_c,
+                    humidity_pct,
+                    soil_moisture,
+                    water_level_cm,
+                    rain_detected
+                FROM sensor_readings
+                ORDER BY id DESC
+                LIMIT 50
+            """).fetchall()
 
-        connection.close()
+        finally:
+            connection.close()
 
         readings = [
             dict(row) for row in rows
@@ -333,23 +407,24 @@ def get_sensor_data():
 
     except Exception:
 
-        app.logger.exception("Failed to retrieve sensor readings")
+        app.logger.exception(
+            "Failed to retrieve sensor readings"
+        )
 
         return jsonify({
             "error": "Could not retrieve sensor readings"
         }), 500
 
 
-
 # --------------------------------------------------
-# 7. ML PREDICTION API
+# 9. MANUAL ML PREDICTION API
 # --------------------------------------------------
 
 @app.route("/predict", methods=["POST"])
 def predict():
 
     try:
-        data = request.get_json()
+        data = request.get_json(silent=True)
 
         if not isinstance(data, dict):
             return jsonify({
@@ -367,7 +442,7 @@ def predict():
                 "missing_features": missing_features
             }), 400
 
-        # Maintain the exact training feature order
+        # Maintain exact training feature order
         input_data = pd.DataFrame(
             [[data[feature] for feature in feature_list]],
             columns=feature_list
@@ -381,6 +456,14 @@ def predict():
         if input_data.isna().any().any():
             return jsonify({
                 "error": "Feature values cannot be null"
+            }), 400
+
+        if not all(
+            math.isfinite(float(value))
+            for value in input_data.to_numpy().flatten()
+        ):
+            return jsonify({
+                "error": "Feature values must be finite numbers"
             }), 400
 
         prediction = float(
@@ -411,8 +494,9 @@ def predict():
             "error": "Internal prediction error"
         }), 500
 
+
 # --------------------------------------------------
-# AUTOMATIC ML PREDICTION API
+# 10. AUTOMATIC ML PREDICTION API
 # --------------------------------------------------
 
 @app.route("/predict/latest", methods=["POST"])
@@ -426,15 +510,17 @@ def predict_latest():
                 "error": "Send a valid JSON object"
             }), 400
 
-        # Use the requested date, or find the latest stored date
+        # Use requested date or latest available date
         observation_date = data.get("observation_date")
 
         if observation_date:
+
             observation_date = date.fromisoformat(
                 observation_date
             ).isoformat()
 
         else:
+
             connection = get_connection()
 
             try:
@@ -453,10 +539,10 @@ def predict_latest():
                     "error": "No daily observations found."
                 }), 400
 
-        # Automatically generate the 13 model features
+        # Generate 13 model features automatically
         features = generate_features(observation_date)
 
-        # Maintain the exact training feature order
+        # Maintain exact training feature order
         input_data = pd.DataFrame(
             [[features[feature] for feature in feature_list]],
             columns=feature_list
@@ -472,7 +558,15 @@ def predict_latest():
                 "error": "Generated features contain missing values"
             }), 400
 
-        # Generate next-day discharge prediction
+        if not all(
+            math.isfinite(float(value))
+            for value in input_data.to_numpy().flatten()
+        ):
+            return jsonify({
+                "error": "Generated features must be finite numbers"
+            }), 400
+
+        # Predict next-day river discharge
         prediction = float(
             model.predict(input_data)[0]
         )
@@ -504,14 +598,17 @@ def predict_latest():
 
     except Exception:
 
-        app.logger.exception("Automatic prediction failed")
+        app.logger.exception(
+            "Automatic prediction failed"
+        )
 
         return jsonify({
             "error": "Internal automatic prediction error"
         }), 500
 
+
 # --------------------------------------------------
-# 8. RUN APPLICATION
+# 11. RUN APPLICATION
 # --------------------------------------------------
 
 if __name__ == "__main__":
